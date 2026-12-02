@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lunar Moon Wi-Fi Setup</title>
+<style>
+  body { background:#0d1117; color:#e6edf3; font-family:sans-serif; margin:20px; }
+  .card { max-width:420px; margin:auto; background:#161b22; border:1px solid #30363d; border-radius:8px; padding:20px; }
+  h2 { color:#79c0ff; margin-top:0; }
+  select, input, button { width:100%; padding:10px; margin-top:8px; margin-bottom:14px; border-radius:6px; border:1px solid #30363d; background:#0d1117; color:#e6edf3; box-sizing:border-box; font-size:15px; }
+  button { background:#238636; border:none; font-weight:bold; cursor:pointer; }
+  button.sec { background:#1f6feb; }
+  #msg { color:#7ee787; font-size:14px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>Lunar Moon Wi-Fi Setup</h2>
+  <button class="sec" onclick="scanWiFi()">Scan Networks</button>
+  <label>Available 2.4 GHz Networks:</label>
+  <select id="nets" onchange="document.getElementById('ssid').value=this.value">
+    <option value="">-- Scanning... --</option>
+  </select>
+  <label>SSID:</label>
+  <input id="ssid" type="text" placeholder="Enter or select Wi-Fi name">
+  <label>Password:</label>
+  <input id="pass" type="password" placeholder="Wi-Fi password">
+  <button onclick="saveWiFi()">Save &amp; Connect</button>
+  <div id="msg"></div>
+</div>
+<script>
+  function scanWiFi() {
+    const sel = document.getElementById('nets');
+    sel.innerHTML = '<option>Scanning...</option>';
+    fetch('/scan').then(r => r.json()).then(list => {
+      sel.innerHTML = '<option value="">-- Select a network --</option>';
+      list.forEach(n => {
+        const opt = document.createElement('option');
+        opt.value = n.ssid;
+        opt.textContent = `${n.ssid} (${n.rssi} dBm)`;
+        sel.appendChild(opt);
+      });
+    });
+  }
+  function saveWiFi() {
+    const ssid = document.getElementById('ssid').value.trim();
+    const pass = document.getElementById('pass').value;
+    if (!ssid) { alert('Please select or enter an SSID'); return; }
+    document.getElementById('msg').textContent = 'Saving & rebooting...';
+    fetch('/save_wifi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass)
+    }).then(r => r.text()).then(t => document.getElementById('msg').textContent = t);
+  }
+  scanWiFi();
+</script>
+</body>
+</html>

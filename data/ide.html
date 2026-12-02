@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-C3 LittleFS Live Editor &amp; CLI</title>
+<style>
+  body { background:#0d1117; color:#e6edf3; font-family:monospace; margin:16px; }
+  .header { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap; }
+  h2 { color:#79c0ff; margin:0; font-size:18px; }
+  .nav-btns { display:flex; gap:8px; align-items:center; }
+  select { background:#161b22; color:#e6edf3; border:1px solid #30363d; padding:6px 10px; border-radius:6px; font-family:monospace; font-size:13px; }
+  .grid { display:flex; flex-direction:column; gap:14px; max-width:960px; margin:auto; }
+  textarea { width:100%; height:44vh; background:#161b22; color:#c9d1d9; border:1px solid #30363d; padding:12px; font-size:13px; border-radius:6px; box-sizing:border-box; }
+  .toolbar { display:flex; align-items:center; gap:12px; margin-top:8px; }
+  button, a.btn { background:#238636; color:#fff; border:none; padding:8px 16px; font-size:14px; border-radius:6px; cursor:pointer; text-decoration:none; display:inline-block; }
+  a.btn.sec { background:#30363d; font-size:12px; padding:6px 12px; }
+  button.danger { background:#da3633; font-size:12px; padding:6px 12px; }
+  #status { color:#58a6ff; font-size:13px; }
+  .cli-box { background:#010409; border:1px solid #30363d; border-radius:6px; padding:10px; }
+  #cli-log { height:24vh; overflow-y:auto; white-space:pre-wrap; font-size:13px; color:#8b949e; margin-bottom:8px; }
+  .cmd-out { color:#e6edf3; }
+  .cmd-in { color:#7ee787; }
+  .cli-input-row { display:flex; align-items:center; gap:8px; border-top:1px solid #21262d; padding-top:8px; }
+  .prompt { color:#7ee787; font-weight:bold; }
+  #cli-in { flex:1; background:transparent; border:none; color:#e6edf3; font-family:monospace; font-size:14px; outline:none; }
+</style>
+</head>
+<body>
+<div class="grid">
+  <div>
+    <div class="header">
+      <div class="nav-btns">
+        <h2>Live File Editor:</h2>
+        <select id="fileSel" onchange="loadFile()">
+          <option value="/init.lua">/init.lua (Lua VM)</option>
+          <option value="/index.html">/index.html (Dashboard UI)</option>
+          <option value="/ide.html">/ide.html (This Editor)</option>
+          <option value="/setup.html">/setup.html (Wi-Fi Setup)</option>
+        </select>
+      </div>
+      <div class="nav-btns">
+        <a class="btn sec" href="/">&larr; Dashboard</a>
+        <button class="danger" onclick="resetWiFi()">Reset Wi-Fi (AP Mode)</button>
+      </div>
+    </div>
+    <textarea id="code" spellcheck="false">Loading...</textarea>
+    <div class="toolbar">
+      <button onclick="saveFile()">Save File</button>
+      <span id="status"></span>
+    </div>
+  </div>
+
+  <div class="cli-box">
+    <div id="cli-log">Lua 5.4 Live CLI ready.</div>
+    <div class="cli-input-row">
+      <span class="prompt">&gt;</span>
+      <input id="cli-in" type="text" placeholder="Type Lua command and press Enter..." autocomplete="off">
+    </div>
+  </div>
+</div>
+
+<script>
+  function loadFile() {
+    const f = document.getElementById('fileSel').value;
+    document.getElementById('status').textContent = 'Loading ' + f + '...';
+    fetch('/file?name=' + encodeURIComponent(f))
+      .then(r => r.text())
+      .then(t => { document.getElementById('code').value = t; document.getElementById('status').textContent = ''; });
+  }
+function saveFile() {
+    const f = document.getElementById('fileSel').value;
+    const st = document.getElementById('status');
+    st.textContent = 'Saving ' + f + '...';
+    const fd = new FormData();
+    fd.append('file', new Blob([document.getElementById('code').value], { type: 'text/plain' }), f);
+    fetch('/upload?file=' + encodeURIComponent(f), { method: 'POST', body: fd })
+      .then(r => r.text())
+      .then(msg => st.textContent = (f === '/init.lua') ? 'Saved & hot-reloaded Lua VM!' : 'Saved ' + f)
+      .catch(e => st.textContent = 'Save error: ' + e);
+  }
+  function resetWiFi() {
+    if (!confirm('Clear saved Wi-Fi credentials and reboot into LunarMoon-Setup AP mode?')) return;
+    fetch('/reset_wifi', { method:'POST' }).then(r => r.text()).then(msg => alert(msg));
+  }
+  const cliIn = document.getElementById('cli-in'), cliLog = document.getElementById('cli-log');
+  const hist = []; let histIdx = 0;
+  function appendLog(text, cls) {
+    const div = document.createElement('div');
+    if (cls) div.className = cls;
+    div.textContent = text;
+    cliLog.appendChild(div);
+    cliLog.scrollTop = cliLog.scrollHeight;
+  }
+  cliIn.addEventListener('keydown', async (e) => {
+    if (e.key === 'ArrowUp' && histIdx > 0) { histIdx--; cliIn.value = hist[histIdx]; e.preventDefault(); }
+    else if (e.key === 'ArrowDown') {
+      if (histIdx < hist.length - 1) { histIdx++; cliIn.value = hist[histIdx]; }
+      else { histIdx = hist.length; cliIn.value = ''; }
+      e.preventDefault();
+    } else if (e.key === 'Enter') {
+      const cmd = cliIn.value.trim(); if (!cmd) return;
+      hist.push(cmd); histIdx = hist.length; cliIn.value = '';
+      appendLog('> ' + cmd, 'cmd-in');
+      const res = await fetch('/exec', { method: 'POST', body: cmd });
+      const out = await res.text();
+      if (out.trim().length > 0) appendLog(out.replace(/\n$/, ''), 'cmd-out');
+    }
+  });
+  loadFile();
+</script>
+</body>
+</html>
