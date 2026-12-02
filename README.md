@@ -48,3 +48,9 @@ It renders a photorealistic lunar surface rotated in real time to match the Moon
 ├── src/
 │   └── main.cpp         # C++ display engine, Lua VM bindings, web server & OTA
 └── platformio.ini
+```
+## Gallery
+
+| Front View | Side / Enclosure View | Live Web Dashboard |
+| :---: | :---: | :---: |
+| ![MoonMood Display Front](images/MoonMood1.jpg) | ![MoonMood Enclosure](images/MoonMood2.jpg) | ![MoonMood Web UI](images/MoonMoodWebUI.jpg) |
