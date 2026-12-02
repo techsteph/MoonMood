@@ -1,4 +1,4 @@
-# MoonMood — Sky-Accurate Lunar Phase & 4-Axis Wellness Display
+# MoonMood — LUA Enabled Sky-Accurate Lunar Phase & 4-Axis Wellness Display
 
 A self-contained circular lunar clock and daily wellness tracker built on an **ESP32-C3 Super Mini** and a **1.28" GC9A01 240×240 IPS display**.
 
