@@ -6,6 +6,7 @@
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <time.h>
+#include <math.h>
 #include <Arduino_GFX_Library.h>
 #include "moon_texture.h"
 
@@ -15,14 +16,14 @@ extern "C" {
 #include <lauxlib.h>
 }
 
-const char* NTP_SERVER = "pool.ntp.org";
-const char* MDNS_HOST  = "moonmood"; // Accessible at http://moonmood.local/
+const char* NTP_SERVER   = "pool.ntp.org";
+const char* MDNS_HOST    = "moonmood";
 
 // --- Tenstar ESP32-C3 Super Mini Pins ---
-const int LED_PIN  = 8;
+const int LED_PIN  = 8; // Onboard Blue LED (Active-LOW)
 const int LED_ON   = LOW;
 const int LED_OFF  = HIGH;
-const int BOOT_BTN = 9;
+const int BOOT_BTN = 9; // Onboard BOOT button (Active-LOW, hold 3s to reset Wi-Fi)
 
 // --- GC9A01 Display & Canvas (Wiring: DC=3, CS=5, SCK=6, MOSI=7, RST=4) ---
 Arduino_DataBus *bus = new Arduino_ESP32SPI(3, 5, 6, 7, GFX_NOT_DEFINED);
@@ -31,48 +32,67 @@ Arduino_Canvas *moonCanvas = new Arduino_Canvas(240, 240, gfx);
 
 const int SCREEN_SIZE = 240;
 const int CENTER      = 120;
-const int MOON_RADIUS = 90;
+const int MOON_RADIUS = 88;
 
-enum MoonTint { TINT_NORMAL = 0, TINT_BLUE = 1, TINT_BLOOD = 2 };
+enum MoonTint {
+    TINT_NORMAL = 0,
+    TINT_BLUE   = 1,
+    TINT_BLOOD  = 2
+};
+
 float globalBrightness = 1.0f;
 
-// --- Shared Live State ---
-double currentLunarAge = 0.0;
-int    currentTint     = 0;
-float  currentTiltDeg  = 0.0f;
-String currentTopLabel = "INITIALIZING";
-String currentBotLabel = "";
-String altBotLabel     = "";
-bool   showAltBottom   = false;
+// --- Shared Telemetry State for Dashboard ---
+double currentLunarAge    = 0.0;
+int    currentTint        = 0;
+double currentSkyTilt     = 0.0;
+String currentTopLabel    = "INITIALIZING";
+String currentBotLabel    = "--";
 
-struct ArcConfig {
-    int val[4]        = {3, 3, 3, 2}; // 0=Mood(TL), 1=Energy(BL), 2=Sleep(TR), 3=Stress(BR)
-    uint32_t color[4] = {0x38BDF8, 0x34D399, 0xA78BFA, 0xF87171};
-} arcState;
+// --- 4-Axis Wellness State (0: Mood, 1: Energy, 2: Sleep, 3: Stress) ---
+int    axisValues[4]      = {3, 3, 3, 2};
+String axisColors[4]      = {"#38bdf8", "#34d399", "#a78bfa", "#f87171"};
+bool   arcPulseEnabled    = true;
+float  arcPulseSpeed      = 2.0f;
 
+// --- Observer Location State ---
+String obsCity            = "Greenwich";
+double obsLat             = 51.48;
+double obsLon             = 0.0;
+double obsTz              = 0.0;
+
+// --- Lua VM, NVS Preferences, IDE Pause State & HTTP Server ---
 lua_State *L = nullptr;
 WebServer server(80);
 Preferences prefs;
-File uploadFile;
 bool reloadRequested = false;
 bool isAPMode = false;
+bool ideMode = false;
+unsigned long ideLastActivity = 0;
+const unsigned long IDE_TIMEOUT_MS = 300000UL; // 5 minutes
 String replOutputBuffer = "";
 
-const char FALLBACK_IDE[] PROGMEM = R"rawliteral(
-<!DOCTYPE html><html><body style="background:#0d1117;color:#e6edf3;font-family:monospace;padding:20px;">
-<h3>LittleFS Recovery Uploader</h3>
-<p>Upload <b>/ide.html</b>, <b>/index.html</b>, <b>/setup.html</b>, or <b>/init.lua</b>:</p>
-<input id="fn" value="/ide.html" style="padding:6px;width:200px;"><br><br>
-<textarea id="txt" style="width:100%;height:60vh;background:#161b22;color:#c9d1d9;"></textarea><br><br>
-<button onclick="const fd=new FormData();fd.append('file',new Blob([txt.value]),fn.value);fetch('/upload?file='+encodeURIComponent(fn.value),{method:'POST',body:fd}).then(r=>r.text()).then(alert)">Upload File</button>
-</body></html>
-)rawliteral";
+// --- Forward Declarations ---
+void callLuaTick();
 
-// --- Fast C++ LUT Shader ---
+// --- Color & Text Helpers ---
+uint16_t hexToRGB565(const String& hexStr, float scale = 1.0f) {
+    String h = hexStr;
+    if (h.startsWith("#")) h.remove(0, 1);
+    if (h.length() != 6) return 0xFFFF;
+    long rgb = strtol(h.c_str(), nullptr, 16);
+    uint8_t r = (uint8_t)(((rgb >> 16) & 0xFF) * scale);
+    uint8_t g = (uint8_t)(((rgb >> 8)  & 0xFF) * scale);
+    uint8_t b = (uint8_t)(( rgb        & 0xFF) * scale);
+    return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+
 uint16_t computeShadedRGB565(uint8_t lum, bool isLit, MoonTint tint) {
     if (lum == 0) return 0x0000;
-    float base = lum * (isLit ? 1.0f : 0.18f) * globalBrightness;
+    float phaseScale = isLit ? 1.0f : 0.18f;
+    float base = lum * phaseScale * globalBrightness;
     uint8_t r, g, b;
+
     if (tint == TINT_BLUE) {
         r = (uint8_t)(base * 0.45f);
         g = (uint8_t)(base * 0.78f);
@@ -89,80 +109,96 @@ uint16_t computeShadedRGB565(uint8_t lum, bool isLit, MoonTint tint) {
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
 
-uint16_t scaleHexToRGB565(uint32_t hex, float factor) {
-    factor = constrain(factor, 0.0f, 1.0f);
-    uint8_t r = (uint8_t)(((hex >> 16) & 0xFF) * factor);
-    uint8_t g = (uint8_t)(((hex >> 8)  & 0xFF) * factor);
-    uint8_t b = (uint8_t)(( hex        & 0xFF) * factor);
-    return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
-}
-
 void drawCenteredText(const char* text, int y, uint16_t color) {
     if (!text || text[0] == '\0') return;
     moonCanvas->setTextSize(1);
     moonCanvas->setTextColor(color);
-    int16_t x1, y1; uint16_t w, h;
+    int16_t x1, y1;
+    uint16_t w, h;
     moonCanvas->getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
     moonCanvas->setCursor(CENTER - (w / 2), y);
     moonCanvas->print(text);
 }
 
-void redrawBottomBanner() {
-    moonCanvas->fillRect(20, 218, 200, 18, 0x0000);
-    uint8_t textVal = (uint8_t)(180.0f * globalBrightness);
-    uint16_t textColor = ((textVal & 0xF8) << 8) | ((textVal & 0xFC) << 3) | (textVal >> 3);
-    const char* activeBot = (showAltBottom && altBotLabel.length() > 0)
-        ? altBotLabel.c_str()
-        : currentBotLabel.c_str();
-    drawCenteredText(activeBot, 222, textColor);
+// --- IDE Pause / Resume Helpers ---
+void drawIdeOverlay() {
+    moonCanvas->fillScreen(0x0000);
+    drawCenteredText("CONFIGURATION", 104, 0x7E1F);
+    drawCenteredText("IN PROGRESS", 122, 0xFFFF);
+    moonCanvas->flush();
 }
 
-void drawMoodArcs() {
-    const float startDeg[4] = {196.0f, 108.0f, 288.0f, 16.0f};
-    const float spanDeg     = 56.0f;
-    const int rInner = 95, rOuter = 101;
+void enterIdeMode() {
+    ideLastActivity = millis();
+    if (!ideMode) {
+        ideMode = true;
+        Serial.println("[IDE] Entering configuration mode (pausing background ticks).");
+        drawIdeOverlay();
+    }
+}
+
+void exitIdeMode() {
+    if (ideMode) {
+        ideMode = false;
+        Serial.println("[IDE] Resuming normal display operations.");
+        if (L != nullptr) {
+            luaL_dostring(L, "last_draw = 0");
+        }
+        callLuaTick();
+    }
+}
+
+// --- Draw 4 Segmented Wellness Arcs Around the Moon ---
+void drawWellnessArcs(float breathScale) {
+    const int startDeg[4] = {196, 108, 288, 16};
+    const int spanDeg = 56;
+    const int rInner  = 95;
+    const int rOuter  = 100;
 
     for (int i = 0; i < 4; i++) {
-        int v = constrain(arcState.val[i], 1, 5);
-        float activeDeg = spanDeg * (v / 5.0f);
-        uint16_t trackCol  = scaleHexToRGB565(arcState.color[i], 0.16f * globalBrightness);
-        uint16_t activeCol = scaleHexToRGB565(arcState.color[i], 0.95f * globalBrightness);
+        uint16_t bgCol = hexToRGB565(axisColors[i], 0.16f * globalBrightness);
+        uint16_t fgCol = hexToRGB565(axisColors[i], breathScale * globalBrightness);
+        int activeSpan = (spanDeg * constrain(axisValues[i], 1, 5)) / 5;
 
-        for (float d = 0.0f; d <= spanDeg; d += 1.0f) {
-            bool isFilled = (i == 0 || i == 1) ? (d >= (spanDeg - activeDeg)) : (d <= activeDeg);
-            float rad = (startDeg[i] + d) * (PI / 180.0f);
-            float cosA = cosf(rad), sinA = sinf(rad);
-            uint16_t col = isFilled ? activeCol : trackCol;
+        for (int a = 0; a < spanDeg; a++) {
+            float rad = (startDeg[i] + a) * (PI / 180.0f);
+            float ca = cosf(rad), sa = sinf(rad);
+            bool isActive = (i == 0 || i == 1) ? (a >= (spanDeg - activeSpan)) : (a < activeSpan);
+            uint16_t col = isActive ? fgCol : bgCol;
+
             for (int r = rInner; r <= rOuter; r++) {
-                moonCanvas->drawPixel(CENTER + (int)roundf(r * cosA), CENTER + (int)roundf(r * sinA), col);
+                moonCanvas->drawPixel(CENTER + (int)(r * ca), CENTER + (int)(r * sa), col);
             }
         }
     }
 }
 
-void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, const char* bottomLabel, float tiltDeg) {
+void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, const char* bottomLabel, double tiltDeg) {
     currentLunarAge = lunarAge;
     currentTint     = (int)tint;
-    currentTiltDeg  = tiltDeg;
-    currentTopLabel = topLabel ? String(topLabel) : "";
-    currentBotLabel = bottomLabel ? String(bottomLabel) : "";
+    currentSkyTilt  = tiltDeg;
+    currentTopLabel = String(topLabel ? topLabel : "");
+    currentBotLabel = String(bottomLabel ? bottomLabel : "");
 
-    uint16_t litLUT[256], shadowLUT[256];
+    uint16_t litLUT[256];
+    uint16_t shadowLUT[256];
     for (int i = 0; i < 256; i++) {
         litLUT[i]    = computeShadedRGB565((uint8_t)i, true, tint);
         shadowLUT[i] = computeShadedRGB565((uint8_t)i, false, tint);
     }
 
     const double SYNODIC_MONTH = 29.53058867;
-    double cosPhase = cos((lunarAge / SYNODIC_MONTH) * 2.0 * PI);
-    bool waxing     = (lunarAge < (SYNODIC_MONTH / 2.0));
+    double phaseAngle = (lunarAge / SYNODIC_MONTH) * 2.0 * PI;
+    double cosPhase   = cos(phaseAngle);
+    bool waxing       = (lunarAge < (SYNODIC_MONTH / 2.0));
 
-    float tiltRad = tiltDeg * (PI / 180.0f);
+    // Negative sign aligns astronomical position angle (CCW on sky) with screen (+y down)
+    float tiltRad = -(float)tiltDeg * (PI / 180.0f);
     float cosT    = cosf(tiltRad);
     float sinT    = sinf(tiltRad);
-    float texScale = 105.0f / (float)MOON_RADIUS;
 
     moonCanvas->fillScreen(0x0000);
+
     for (int y = -MOON_RADIUS; y <= MOON_RADIUS; y++) {
         int py = CENTER + y;
         int maxHalfWidth = (int)sqrt((double)(MOON_RADIUS * MOON_RADIUS - y * y));
@@ -173,24 +209,63 @@ void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, cons
             float rx =  x * cosT + y * sinT;
             float ry = -x * sinT + y * cosT;
 
-            double halfW_rot   = sqrt(max(0.0, (double)(MOON_RADIUS * MOON_RADIUS) - (double)(ry * ry)));
-            double terminatorX = halfW_rot * cosPhase;
-            bool isLit = waxing ? (rx >= terminatorX) : (rx <= -terminatorX);
+            float halfWRot = sqrtf(fmaxf(0.0f, (float)(MOON_RADIUS * MOON_RADIUS) - ry * ry));
+            float termX    = halfWRot * (float)cosPhase;
+            bool isLit     = waxing ? (rx >= termX) : (rx <= -termX);
 
-            int texX = constrain(CENTER + (int)roundf(rx * texScale), 0, SCREEN_SIZE - 1);
-            int texY = constrain(CENTER + (int)roundf(ry * texScale), 0, SCREEN_SIZE - 1);
+            int texX = constrain(CENTER + (int)((rx * 105.0f) / MOON_RADIUS), 0, 239);
+            int texY = constrain(CENTER + (int)((ry * 105.0f) / MOON_RADIUS), 0, 239);
             uint8_t lum = pgm_read_byte(&moon_texture[texY * SCREEN_SIZE + texX]);
             moonCanvas->drawPixel(px, py, isLit ? litLUT[lum] : shadowLUT[lum]);
         }
     }
 
-    drawMoodArcs();
+    drawWellnessArcs(1.0f);
 
-    uint8_t textVal = (uint8_t)(180.0f * globalBrightness);
+    uint8_t textVal = (uint8_t)(190.0f * globalBrightness);
     uint16_t textColor = ((textVal & 0xF8) << 8) | ((textVal & 0xFC) << 3) | (textVal >> 3);
-    drawCenteredText(topLabel, 10, textColor);
-    redrawBottomBanner();
+    drawCenteredText(topLabel, 8, textColor);
+    drawCenteredText(bottomLabel, 224, textColor);
+
     moonCanvas->flush();
+}
+
+// --- Load / Save Location & Mood in NVS ---
+void loadSavedState() {
+    prefs.begin("moonmood", true);
+    axisValues[0]   = prefs.getInt("m", 3);
+    axisValues[1]   = prefs.getInt("e", 3);
+    axisValues[2]   = prefs.getInt("s", 3);
+    axisValues[3]   = prefs.getInt("st", 2);
+    axisColors[0]   = prefs.getString("c0", "#38bdf8");
+    axisColors[1]   = prefs.getString("c1", "#34d399");
+    axisColors[2]   = prefs.getString("c2", "#a78bfa");
+    axisColors[3]   = prefs.getString("c3", "#f87171");
+    arcPulseEnabled = prefs.getBool("pulse", true);
+    arcPulseSpeed   = prefs.getFloat("pspd", 2.0f);
+    obsCity         = prefs.getString("city", "Greenwich");
+    obsLat          = prefs.getDouble("lat", 51.48);
+    obsLon          = prefs.getDouble("lon", 0.0);
+    obsTz           = prefs.getDouble("tz", 0.0);
+    prefs.end();
+}
+
+void saveMoodNVS() {
+    prefs.begin("moonmood", false);
+    prefs.putInt("m",  axisValues[0]);
+    prefs.putInt("e",  axisValues[1]);
+    prefs.putInt("s",  axisValues[2]);
+    prefs.putInt("st", axisValues[3]);
+    prefs.end();
+}
+
+void saveLocationNVS() {
+    prefs.begin("moonmood", false);
+    prefs.putString("city", obsCity);
+    prefs.putDouble("lat",  obsLat);
+    prefs.putDouble("lon",  obsLon);
+    prefs.putDouble("tz",   obsTz);
+    prefs.end();
 }
 
 void triggerWiFiReset() {
@@ -204,66 +279,13 @@ void triggerWiFiReset() {
 
 // --- Lua C Bindings (moon.*) ---
 static int l_moon_render(lua_State *L) {
-    renderMoonNative(luaL_checknumber(L, 1),
-                     (MoonTint)(int)luaL_optnumber(L, 2, 0),
-                     luaL_optstring(L, 3, ""),
-                     luaL_optstring(L, 4, ""),
-                     (float)luaL_optnumber(L, 5, 0.0));
+    double age          = luaL_checknumber(L, 1);
+    int tint            = (int)luaL_optnumber(L, 2, 0);
+    const char* topLbl  = luaL_optstring(L, 3, "");
+    const char* botLbl  = luaL_optstring(L, 4, "");
+    double tiltDeg      = luaL_optnumber(L, 5, 0.0);
+    renderMoonNative(age, (MoonTint)tint, topLbl, botLbl, tiltDeg);
     return 0;
-}
-
-static int l_moon_set_alt_bottom(lua_State *L) {
-    altBotLabel = String(luaL_optstring(L, 1, ""));
-    redrawBottomBanner();
-    moonCanvas->flush();
-    return 0;
-}
-
-static int l_moon_ip(lua_State *L) {
-    lua_pushstring(L, WiFi.localIP().toString().c_str());
-    return 1;
-}
-
-static int l_moon_arcs(lua_State *L) {
-    for (int i = 0; i < 4; i++) {
-        if (!lua_isnoneornil(L, i + 1)) arcState.val[i] = constrain((int)luaL_checknumber(L, i + 1), 1, 5);
-        if (!lua_isnoneornil(L, i + 5)) arcState.color[i] = (uint32_t)luaL_checknumber(L, i + 5);
-    }
-    drawMoodArcs();
-    moonCanvas->flush();
-    return 0;
-}
-
-static int l_moon_pulse(lua_State *L) {
-    return 0;
-}
-
-static int l_moon_fs_write(lua_State *L) {
-    File f = LittleFS.open(luaL_checkstring(L, 1), "w");
-    if (!f) { lua_pushboolean(L, false); return 1; }
-    f.print(luaL_checkstring(L, 2));
-    f.close();
-    lua_pushboolean(L, true);
-    return 1;
-}
-
-static int l_moon_fs_append(lua_State *L) {
-    File f = LittleFS.open(luaL_checkstring(L, 1), "a");
-    if (!f) { lua_pushboolean(L, false); return 1; }
-    f.println(luaL_checkstring(L, 2));
-    f.close();
-    lua_pushboolean(L, true);
-    return 1;
-}
-
-static int l_moon_fs_read(lua_State *L) {
-    const char* path = luaL_checkstring(L, 1);
-    if (!LittleFS.exists(path)) { lua_pushnil(L); return 1; }
-    File f = LittleFS.open(path, "r");
-    String content = f.readString();
-    f.close();
-    lua_pushstring(L, content.c_str());
-    return 1;
 }
 
 static int l_moon_brightness(lua_State *L) {
@@ -279,15 +301,20 @@ static int l_moon_rotation(lua_State *L) {
 }
 
 static int l_moon_time(lua_State *L) {
-    time_t now; time(&now);
+    time_t now;
+    time(&now);
     lua_pushnumber(L, (lua_Number)now);
     return 1;
 }
 
 static int l_moon_localtime(lua_State *L) {
-    time_t now; time(&now);
-    now += (time_t)(luaL_optnumber(L, 1, 0.0) * 3600.0);
-    struct tm t; gmtime_r(&now, &t);
+    double offsetHours = luaL_optnumber(L, 1, obsTz);
+    time_t now;
+    time(&now);
+    now += (time_t)(offsetHours * 3600.0);
+    struct tm t;
+    gmtime_r(&now, &t);
+
     lua_newtable(L);
     lua_pushinteger(L, t.tm_hour);        lua_setfield(L, -2, "hour");
     lua_pushinteger(L, t.tm_min);         lua_setfield(L, -2, "min");
@@ -297,6 +324,65 @@ static int l_moon_localtime(lua_State *L) {
     lua_pushinteger(L, t.tm_year + 1900); lua_setfield(L, -2, "year");
     lua_pushinteger(L, t.tm_yday + 1);    lua_setfield(L, -2, "yday");
     return 1;
+}
+
+static int l_moon_get_location(lua_State *L) {
+    lua_newtable(L);
+    lua_pushstring(L, obsCity.c_str()); lua_setfield(L, -2, "city");
+    lua_pushnumber(L, obsLat);          lua_setfield(L, -2, "lat");
+    lua_pushnumber(L, obsLon);          lua_setfield(L, -2, "lon");
+    lua_pushnumber(L, obsTz);           lua_setfield(L, -2, "tz");
+    return 1;
+}
+
+static int l_moon_set_location(lua_State *L) {
+    obsCity = String(luaL_checkstring(L, 1));
+    obsLat  = luaL_checknumber(L, 2);
+    obsLon  = luaL_checknumber(L, 3);
+    obsTz   = luaL_checknumber(L, 4);
+    saveLocationNVS();
+    return 0;
+}
+
+static int l_moon_get_axes(lua_State *L) {
+    lua_newtable(L);
+    for (int i = 0; i < 4; i++) {
+        lua_pushinteger(L, axisValues[i]);
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+static int l_moon_set_axes(lua_State *L) {
+    for (int i = 0; i < 4; i++) {
+        axisValues[i] = constrain((int)luaL_optnumber(L, i + 1, axisValues[i]), 1, 5);
+    }
+    saveMoodNVS();
+    return 0;
+}
+
+static int l_moon_set_arc_colors(lua_State *L) {
+    for (int i = 0; i < 4; i++) {
+        const char* c = luaL_optstring(L, i + 1, nullptr);
+        if (c && c[0] == '#') axisColors[i] = String(c);
+    }
+    prefs.begin("moonmood", false);
+    prefs.putString("c0", axisColors[0]);
+    prefs.putString("c1", axisColors[1]);
+    prefs.putString("c2", axisColors[2]);
+    prefs.putString("c3", axisColors[3]);
+    prefs.end();
+    return 0;
+}
+
+static int l_moon_set_pulse(lua_State *L) {
+    arcPulseEnabled = lua_toboolean(L, 1);
+    arcPulseSpeed   = (float)luaL_optnumber(L, 2, 2.0);
+    prefs.begin("moonmood", false);
+    prefs.putBool("pulse", arcPulseEnabled);
+    prefs.putFloat("pspd", arcPulseSpeed);
+    prefs.end();
+    return 0;
 }
 
 static int l_moon_led(lua_State *L) {
@@ -315,13 +401,17 @@ static int l_moon_delay(lua_State *L) {
     return 0;
 }
 
-static int l_moon_reset_wifi(lua_State *L) { triggerWiFiReset(); return 0; }
+static int l_moon_reset_wifi(lua_State *L) {
+    triggerWiFiReset();
+    return 0;
+}
 
 static int l_custom_print(lua_State *L) {
     int n = lua_gettop(L);
     String line = "";
     for (int i = 1; i <= n; i++) {
-        size_t len; const char *s = luaL_tolstring(L, i, &len);
+        size_t len;
+        const char *s = luaL_tolstring(L, i, &len);
         if (i > 1) line += "\t";
         line += s;
         lua_pop(L, 1);
@@ -332,19 +422,29 @@ static int l_custom_print(lua_State *L) {
 }
 
 static const luaL_Reg moon_lib[] = {
-    {"render", l_moon_render}, {"set_alt_bottom", l_moon_set_alt_bottom}, {"ip", l_moon_ip},
-    {"arcs", l_moon_arcs}, {"pulse", l_moon_pulse},
-    {"fs_write", l_moon_fs_write}, {"fs_append", l_moon_fs_append}, {"fs_read", l_moon_fs_read},
-    {"brightness", l_moon_brightness}, {"rotation", l_moon_rotation},
-    {"time", l_moon_time}, {"localtime", l_moon_localtime},
-    {"led", l_moon_led}, {"delay", l_moon_delay},
-    {"reset_wifi", l_moon_reset_wifi}, {"print", l_custom_print}, {NULL, NULL}
+    {"render",         l_moon_render},
+    {"brightness",     l_moon_brightness},
+    {"rotation",       l_moon_rotation},
+    {"time",           l_moon_time},
+    {"localtime",      l_moon_localtime},
+    {"get_location",   l_moon_get_location},
+    {"set_location",   l_moon_set_location},
+    {"get_axes",       l_moon_get_axes},
+    {"set_axes",       l_moon_set_axes},
+    {"set_arc_colors", l_moon_set_arc_colors},
+    {"set_pulse",      l_moon_set_pulse},
+    {"led",            l_moon_led},
+    {"delay",          l_moon_delay},
+    {"reset_wifi",     l_moon_reset_wifi},
+    {"print",          l_custom_print},
+    {NULL, NULL}
 };
 
 String evalLuaREPL(const String& cmd) {
     if (L == nullptr) return "ERROR: Lua VM not initialized\n";
     replOutputBuffer = "";
     int topBefore = lua_gettop(L);
+
     String exprCode = "return " + cmd;
     int status = luaL_loadbuffer(L, exprCode.c_str(), exprCode.length(), "=cli");
     if (status != LUA_OK) {
@@ -353,37 +453,51 @@ String evalLuaREPL(const String& cmd) {
     }
     if (status != LUA_OK) {
         String err = String("Syntax Error: ") + lua_tostring(L, -1) + "\n";
-        lua_settop(L, topBefore); return err;
+        lua_settop(L, topBefore);
+        return err;
     }
     if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK) {
         String err = String("Runtime Error: ") + lua_tostring(L, -1) + "\n";
-        lua_settop(L, topBefore); return err;
+        lua_settop(L, topBefore);
+        return err;
     }
     int nResults = lua_gettop(L) - topBefore;
-    for (int i = 1; i <= nResults; i++) {
-        size_t len; const char *s = luaL_tolstring(L, topBefore + i, &len);
-        if (i > 1) replOutputBuffer += "\t";
-        replOutputBuffer += s;
-        lua_pop(L, 1);
+    if (nResults > 0) {
+        for (int i = 1; i <= nResults; i++) {
+            size_t len;
+            const char *s = luaL_tolstring(L, topBefore + i, &len);
+            if (i > 1) replOutputBuffer += "\t";
+            replOutputBuffer += s;
+            lua_pop(L, 1);
+        }
+        replOutputBuffer += "\n";
     }
-    if (nResults > 0) replOutputBuffer += "\n";
     lua_settop(L, topBefore);
     return replOutputBuffer;
 }
 
 void startLuaVM() {
-    if (L != nullptr) { lua_close(L); L = nullptr; }
+    if (L != nullptr) {
+        lua_close(L);
+        L = nullptr;
+    }
     L = luaL_newstate();
     luaL_openlibs(L);
+
     lua_pushcfunction(L, l_custom_print);
     lua_setglobal(L, "print");
     luaL_newlib(L, moon_lib);
     lua_setglobal(L, "moon");
 
-    if (!LittleFS.exists("/init.lua")) return;
+    if (!LittleFS.exists("/init.lua")) {
+        Serial.println("[LUA] /init.lua not found on LittleFS!");
+        return;
+    }
     File f = LittleFS.open("/init.lua", "r");
     String script = f.readString();
     f.close();
+
+    Serial.printf("[LUA] Running /init.lua (%u bytes)...\n", script.length());
     if (luaL_dostring(L, script.c_str()) != LUA_OK) {
         Serial.printf("[LUA ERROR] %s\n", lua_tostring(L, -1));
         lua_pop(L, 1);
@@ -398,47 +512,23 @@ void callLuaTick() {
             Serial.printf("[LUA TICK ERROR] %s\n", lua_tostring(L, -1));
             lua_pop(L, 1);
         }
-    } else lua_pop(L, 1);
-}
-
-bool serveLittleFSFile(const char* path, const char* contentType) {
-    if (!LittleFS.exists(path)) return false;
-    File f = LittleFS.open(path, "r");
-    if (!f) return false;
-    server.setContentLength(f.size());
-    server.send(200, contentType, "");
-    WiFiClient client = server.client();
-    uint8_t buf[512];
-    while (f.available()) {
-        size_t len = f.read(buf, sizeof(buf));
-        client.write(buf, len);
+    } else {
+        lua_pop(L, 1);
     }
-    f.close();
-    return true;
 }
 
-void setupOTA() {
-    ArduinoOTA.setHostname(MDNS_HOST);
-    ArduinoOTA.onStart([]() {
-        moonCanvas->fillScreen(0x0000);
-        drawCenteredText("FIRMWARE UPDATE", 95, 0x7E1F);
-        drawCenteredText("Do not unplug...", 120, 0xBDF7);
-        moonCanvas->flush();
-    });
-    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-        int pct = (progress * 100) / total;
-        int barW = (pct * 160) / 100;
-        moonCanvas->fillRect(40, 145, barW, 8, 0x7FE0);
-        moonCanvas->flush();
-    });
-    ArduinoOTA.onEnd([]() {
-        moonCanvas->fillScreen(0x0000);
-        drawCenteredText("UPDATE COMPLETE", 105, 0x7FE0);
-        drawCenteredText("Rebooting...", 128, 0xFFFF);
-        moonCanvas->flush();
-    });
-    ArduinoOTA.begin();
-}
+// --- AP Mode Setup Portal (Fallback if LittleFS /setup.html is missing) ---
+const char HTML_WIFI_SETUP_FALLBACK[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lunar Moon Wi-Fi Setup</title><style>body{background:#090d14;color:#e6edf3;font-family:sans-serif;padding:20px;}
+.card{max-width:420px;margin:auto;background:#121824;border:1px solid #232d3f;border-radius:14px;padding:20px;}
+input,select,button{width:100%;padding:10px;margin:8px 0 14px;border-radius:8px;border:1px solid #30363d;background:#0d121b;color:#e6edf3;box-sizing:border-box;}
+button{background:#238636;border:none;font-weight:700;cursor:pointer;}</style></head>
+<body><div class="card"><h2>Lunar Moon Wi-Fi Setup</h2>
+<input id="ssid" placeholder="Wi-Fi SSID"><input id="pass" type="password" placeholder="Password">
+<button onclick="fetch('/save_wifi',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'ssid='+encodeURIComponent(ssid.value)+'&pass='+encodeURIComponent(pass.value)}).then(r=>r.text()).then(alert)">Save & Connect</button>
+</div></body></html>
+)rawliteral";
 
 void startAPSetupMode() {
     isAPMode = true;
@@ -454,147 +544,182 @@ void startAPSetupMode() {
     moonCanvas->flush();
 
     server.on("/", HTTP_GET, []() {
-        if (!serveLittleFSFile("/setup.html", "text/html")) {
-            server.send(200, "text/html", "<form method='POST' action='/save_wifi'>SSID:<input name='ssid'><br>Pass:<input name='pass' type='password'><br><button>Save</button></form>");
+        if (LittleFS.exists("/setup.html")) {
+            File f = LittleFS.open("/setup.html", "r");
+            server.streamFile(f, "text/html");
+            f.close();
+        } else {
+            server.send_P(200, "text/html", HTML_WIFI_SETUP_FALLBACK);
         }
     });
+
     server.on("/scan", HTTP_GET, []() {
         int n = WiFi.scanNetworks();
         String json = "[";
         for (int i = 0; i < n; i++) {
             if (i > 0) json += ",";
-            String s = WiFi.SSID(i); s.replace("\"", "\\\"");
+            String s = WiFi.SSID(i);
+            s.replace("\"", "\\\"");
             json += "{\"ssid\":\"" + s + "\",\"rssi\":" + String(WiFi.RSSI(i)) + "}";
         }
         json += "]";
         server.send(200, "application/json", json);
     });
+
     server.on("/save_wifi", HTTP_POST, []() {
-        String ssid = server.arg("ssid"), pass = server.arg("pass");
+        String ssid = server.arg("ssid");
+        String pass = server.arg("pass");
         if (ssid.length() > 0) {
             prefs.begin("wifi", false);
             prefs.putString("ssid", ssid);
             prefs.putString("pass", pass);
             prefs.end();
-            server.send(200, "text/plain", "Saved! Rebooting...");
+            server.send(200, "text/plain", "Saved! Rebooting to connect to " + ssid + "...");
             delay(1000);
             ESP.restart();
-        } else server.send(400, "text/plain", "Missing SSID");
+        } else {
+            server.send(400, "text/plain", "Missing SSID");
+        }
     });
+
     server.begin();
 }
 
 void setupWebServer() {
+    // Public Dashboard (exits IDE mode and restores live Moon immediately)
     server.on("/", HTTP_GET, []() {
-        if (!serveLittleFSFile("/index.html", "text/html")) {
-            server.send_P(200, "text/html", FALLBACK_IDE);
+        exitIdeMode();
+        if (LittleFS.exists("/index.html")) {
+            File f = LittleFS.open("/index.html", "r");
+            server.streamFile(f, "text/html");
+            f.close();
+        } else {
+            server.send(404, "text/plain", "/index.html not found on LittleFS. Run Upload Filesystem Image.");
         }
     });
 
+    // Developer Lua IDE & Live CLI (pauses Moon ticks & shows Configuration in Progress)
     server.on("/ide", HTTP_GET, []() {
-        if (!serveLittleFSFile("/ide.html", "text/html")) {
-            server.send_P(200, "text/html", FALLBACK_IDE);
+        enterIdeMode();
+        if (LittleFS.exists("/ide.html")) {
+            File f = LittleFS.open("/ide.html", "r");
+            server.streamFile(f, "text/html");
+            f.close();
+        } else {
+            server.send(404, "text/plain", "/ide.html not found on LittleFS.");
         }
     });
 
+    // Explicit exit endpoint if needed
+    server.on("/ide_exit", HTTP_POST, []() {
+        exitIdeMode();
+        server.send(200, "text/plain", "OK");
+    });
+
+    // Stream 57.6KB lunar surface map from PROGMEM
     server.on("/texture", HTTP_GET, []() {
         server.sendHeader("Cache-Control", "public, max-age=86400");
-        server.send_P(200, "application/octet-stream", (const char*)moon_texture, SCREEN_SIZE * SCREEN_SIZE);
+        server.setContentLength(57600);
+        server.send(200, "application/octet-stream", "");
+        WiFiClient client = server.client();
+        const size_t chunk = 1024;
+        uint8_t buf[chunk];
+        for (size_t offset = 0; offset < 57600; offset += chunk) {
+            size_t len = min(chunk, (size_t)(57600 - offset));
+            memcpy_P(buf, &moon_texture[offset], len);
+            client.write(buf, len);
+        }
     });
 
+    // Live JSON Status Telemetry
     server.on("/status", HTTP_GET, []() {
-        time_t now; time(&now);
-        struct tm t; gmtime_r(&now, &t);
-        char timeBuf[32], colBuf[64];
-        snprintf(timeBuf, sizeof(timeBuf), "%04d-%02d-%02d %02d:%02d UTC",
+        time_t now;
+        time(&now);
+        now += (time_t)(obsTz * 3600.0);
+        struct tm t;
+        gmtime_r(&now, &t);
+        char timeBuf[64];
+        snprintf(timeBuf, sizeof(timeBuf), "%04d-%02d-%02d %02d:%02d",
                  t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
-        snprintf(colBuf, sizeof(colBuf), "[\"#%06X\",\"#%06X\",\"#%06X\",\"#%06X\"]",
-                 arcState.color[0], arcState.color[1], arcState.color[2], arcState.color[3]);
 
         String topEsc = currentTopLabel; topEsc.replace("\"", "\\\"");
         String botEsc = currentBotLabel; botEsc.replace("\"", "\\\"");
 
         String json = "{";
-        json += "\"age\":" + String(currentLunarAge, 3) + ",";
+        json += "\"age\":" + String(currentLunarAge, 4) + ",";
         json += "\"tint\":" + String(currentTint) + ",";
-        json += "\"tilt\":" + String(currentTiltDeg, 1) + ",";
+        json += "\"tilt\":" + String(currentSkyTilt, 1) + ",";
         json += "\"topLabel\":\"" + topEsc + "\",";
         json += "\"botLabel\":\"" + botEsc + "\",";
+        json += "\"arcs\":[" + String(axisValues[0]) + "," + String(axisValues[1]) + "," + String(axisValues[2]) + "," + String(axisValues[3]) + "],";
+        json += "\"arcColors\":[\"" + axisColors[0] + "\",\"" + axisColors[1] + "\",\"" + axisColors[2] + "\",\"" + axisColors[3] + "\"],";
+        json += "\"pulse\":" + String(arcPulseEnabled ? "true" : "false") + ",";
+        json += "\"pulseSpeed\":" + String(arcPulseSpeed, 2) + ",";
         json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
-        json += "\"mdns\":\"moonmood.local\",";
-        json += "\"brightness\":" + String(globalBrightness, 2) + ",";
-        json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
-        json += "\"arcs\":[" + String(arcState.val[0]) + "," + String(arcState.val[1]) + "," + String(arcState.val[2]) + "," + String(arcState.val[3]) + "],";
-        json += "\"arcColors\":" + String(colBuf) + ",";
-        json += "\"pulse\":false,";
-        json += "\"pulseSpeed\":0,";
-        json += "\"timeStr\":\"" + String(timeBuf) + "\"";
+        json += "\"mdns\":\"" + String(MDNS_HOST) + ".local\",";
+        json += "\"timeStr\":\"" + String(timeBuf) + "\",";
+        json += "\"rssi\":" + String(WiFi.RSSI());
         json += "}";
         server.send(200, "application/json", json);
     });
 
+    // Save 4-Axis Wellness Check-In & Log to CSV via Lua
     server.on("/mood", HTTP_POST, []() {
-        int m  = constrain(server.arg("m").toInt(), 1, 5);
-        int e  = constrain(server.arg("e").toInt(), 1, 5);
-        int s  = constrain(server.arg("s").toInt(), 1, 5);
-        int st = constrain(server.arg("st").toInt(), 1, 5);
-        arcState.val[0] = m; arcState.val[1] = e; arcState.val[2] = s; arcState.val[3] = st;
+        if (server.hasArg("m"))  axisValues[0] = constrain(server.arg("m").toInt(),  1, 5);
+        if (server.hasArg("e"))  axisValues[1] = constrain(server.arg("e").toInt(),  1, 5);
+        if (server.hasArg("s"))  axisValues[2] = constrain(server.arg("s").toInt(),  1, 5);
+        if (server.hasArg("st")) axisValues[3] = constrain(server.arg("st").toInt(), 1, 5);
+        saveMoodNVS();
 
         if (L != nullptr) {
-            lua_getglobal(L, "on_mood_update");
+            lua_getglobal(L, "on_mood_saved");
             if (lua_isfunction(L, -1)) {
-                lua_pushinteger(L, m); lua_pushinteger(L, e);
-                lua_pushinteger(L, s); lua_pushinteger(L, st);
-                if (lua_pcall(L, 4, 0, 0) != LUA_OK) lua_pop(L, 1);
-            } else lua_pop(L, 1);
+                lua_pushinteger(L, axisValues[0]);
+                lua_pushinteger(L, axisValues[1]);
+                lua_pushinteger(L, axisValues[2]);
+                lua_pushinteger(L, axisValues[3]);
+                if (lua_pcall(L, 4, 0, 0) != LUA_OK) {
+                    Serial.printf("[LUA MOOD ERR] %s\n", lua_tostring(L, -1));
+                    lua_pop(L, 1);
+                }
+            } else {
+                lua_pop(L, 1);
+            }
         }
-        server.send(200, "text/plain", "Saved & updated display!");
+        server.send(200, "text/plain", "Saved to display & logged to /mood_history.csv!");
     });
 
+    // Observer Location GET / POST
     server.on("/location", HTTP_GET, []() {
-        if (L != nullptr) {
-            lua_getglobal(L, "get_location_json");
-            if (lua_isfunction(L, -1) && lua_pcall(L, 0, 1, 0) == LUA_OK) {
-                const char* res = lua_tostring(L, -1);
-                String json = res ? String(res) : "{}";
-                lua_pop(L, 1);
-                server.send(200, "application/json", json);
-                return;
-            }
-            lua_pop(L, 1);
-        }
-        server.send(200, "application/json", "{\"city\":\"Default\",\"lat\":43.62,\"lon\":6.99,\"tz\":1}");
+        String c = obsCity; c.replace("\"", "\\\"");
+        String json = "{\"city\":\"" + c + "\",\"lat\":" + String(obsLat, 4) +
+                      ",\"lon\":" + String(obsLon, 4) + ",\"tz\":" + String(obsTz, 1) + "}";
+        server.send(200, "application/json", json);
     });
 
     server.on("/location", HTTP_POST, []() {
-        float lat   = server.arg("lat").toFloat();
-        float lon   = server.arg("lon").toFloat();
-        float tz    = server.arg("tz").toFloat();
-        String city = server.arg("city");
-        city.replace("\"", ""); city.replace("\n", ""); city.replace("\r", "");
-        if (city.length() == 0) city = "Custom";
+        if (server.hasArg("city")) obsCity = server.arg("city");
+        if (server.hasArg("lat"))  obsLat  = server.arg("lat").toDouble();
+        if (server.hasArg("lon"))  obsLon  = server.arg("lon").toDouble();
+        if (server.hasArg("tz"))   obsTz   = server.arg("tz").toDouble();
+        saveLocationNVS();
 
         if (L != nullptr) {
-            lua_getglobal(L, "set_location");
-            if (lua_isfunction(L, -1)) {
-                lua_pushstring(L, city.c_str());
-                lua_pushnumber(L, lat);
-                lua_pushnumber(L, lon);
-                lua_pushnumber(L, tz);
-                if (lua_pcall(L, 4, 0, 0) != LUA_OK) lua_pop(L, 1);
-            } else lua_pop(L, 1);
+            luaL_dostring(L, "last_draw = 0");
+            callLuaTick();
         }
-        server.send(200, "text/plain", "Location updated & sky angle recalculated!");
+        server.send(200, "text/plain", "Location saved (" + obsCity + ") & sky tilt recalculated!");
     });
 
+    // Similar Seasonal & Lunar Recall Templates from Lua
     server.on("/templates", HTTP_GET, []() {
         if (L != nullptr) {
-            lua_getglobal(L, "get_similar_templates");
+            lua_getglobal(L, "get_similar_templates_json");
             if (lua_isfunction(L, -1) && lua_pcall(L, 0, 1, 0) == LUA_OK) {
                 const char* res = lua_tostring(L, -1);
-                String json = res ? String(res) : "[]";
+                String out = res ? String(res) : "[]";
                 lua_pop(L, 1);
-                server.send(200, "application/json", json);
+                server.send(200, "application/json", out);
                 return;
             }
             lua_pop(L, 1);
@@ -602,40 +727,45 @@ void setupWebServer() {
         server.send(200, "application/json", "[]");
     });
 
-    server.on("/file", HTTP_GET, []() {
-        String path = server.hasArg("name") ? server.arg("name") : "/init.lua";
+    // File Read / Write / REPL Endpoints for Web IDE (keep ideMode alive)
+    server.on("/script", HTTP_GET, []() {
+        enterIdeMode();
+        String path = server.hasArg("file") ? server.arg("file") : "/init.lua";
         if (!path.startsWith("/")) path = "/" + path;
-        if (!serveLittleFSFile(path.c_str(), "text/plain")) {
-            server.send(200, "text/plain", "-- File not found: " + path + "\n");
+        if (LittleFS.exists(path)) {
+            File f = LittleFS.open(path, "r");
+            server.streamFile(f, "text/plain");
+            f.close();
+        } else {
+            server.send(200, "text/plain", "-- File not found\n");
         }
     });
 
-    server.on("/upload", HTTP_POST,
-        []() {
-            server.sendHeader("Connection", "close");
-            server.send(200, "text/plain", "Saved!");
-        },
-        []() {
-            HTTPUpload& upload = server.upload();
-            if (upload.status == UPLOAD_FILE_START) {
-                String path = server.hasArg("file") ? server.arg("file") : "/init.lua";
-                if (!path.startsWith("/")) path = "/" + path;
-                uploadFile = LittleFS.open(path, "w");
-            } else if (upload.status == UPLOAD_FILE_WRITE) {
-                if (uploadFile) uploadFile.write(upload.buf, upload.currentSize);
-            } else if (upload.status == UPLOAD_FILE_END) {
-                if (uploadFile) {
-                    uploadFile.close();
-                    String path = server.hasArg("file") ? server.arg("file") : "/init.lua";
-                    if (path == "/init.lua" || path == "init.lua") reloadRequested = true;
-                }
+    server.on("/upload", HTTP_POST, []() {
+        enterIdeMode();
+        String path = server.hasArg("file") ? server.arg("file") : "/init.lua";
+        if (!path.startsWith("/")) path = "/" + path;
+        if (server.hasArg("plain")) {
+            File f = LittleFS.open(path, "w");
+            if (f) {
+                f.print(server.arg("plain"));
+                f.close();
+                if (path == "/init.lua") reloadRequested = true;
+                server.send(200, "text/plain", "Saved " + path + "!");
+                return;
             }
         }
-    );
+        server.send(400, "text/plain", "Upload failed");
+    });
 
     server.on("/exec", HTTP_POST, []() {
-        if (server.hasArg("plain")) server.send(200, "text/plain", evalLuaREPL(server.arg("plain")));
-        else server.send(400, "text/plain", "No command provided\n");
+        enterIdeMode();
+        if (server.hasArg("plain")) {
+            String output = evalLuaREPL(server.arg("plain"));
+            server.send(200, "text/plain", output);
+        } else {
+            server.send(400, "text/plain", "No command provided\n");
+        }
     });
 
     server.on("/reset_wifi", HTTP_POST, []() {
@@ -650,11 +780,17 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200);
     delay(1500);
+
     pinMode(LED_PIN, OUTPUT);
     pinMode(BOOT_BTN, INPUT_PULLUP);
     digitalWrite(LED_PIN, LED_OFF);
 
-    LittleFS.begin(true);
+    if (!LittleFS.begin(true)) {
+        Serial.println("ERROR: LittleFS mount failed!");
+    }
+
+    loadSavedState();
+
     gfx->begin();
     gfx->fillScreen(0x0000);
     moonCanvas->begin();
@@ -664,19 +800,32 @@ void setup() {
     String savedPass = prefs.getString("pass", "");
     prefs.end();
 
-    if (savedSSID.length() == 0) { startAPSetupMode(); return; }
+    if (savedSSID.length() == 0) {
+        startAPSetupMode();
+        return;
+    }
 
+    Serial.printf("[STATE 1] Connecting to %s", savedSSID.c_str());
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
     WiFi.setTxPower(WIFI_POWER_8_5dBm);
     WiFi.begin(savedSSID.c_str(), savedPass.c_str());
 
-    unsigned long startAttempt = millis(), lastBlink = 0;
+    unsigned long startAttempt = millis();
+    unsigned long lastBlink = 0;
     bool ledState = false;
+
     while (WiFi.status() != WL_CONNECTED) {
-        if (millis() - startAttempt > 15000UL) { startAPSetupMode(); return; }
+        if (millis() - startAttempt > 15000UL) {
+            Serial.println("\n[STATE 1] Connection timed out! Switching to AP Setup Mode...");
+            startAPSetupMode();
+            return;
+        }
         if (millis() - lastBlink >= 500) {
-            lastBlink = millis(); ledState = !ledState;
+            lastBlink = millis();
+            ledState = !ledState;
             digitalWrite(LED_PIN, ledState ? LED_ON : LED_OFF);
+            Serial.print(".");
         }
         delay(10);
     }
@@ -684,16 +833,29 @@ void setup() {
     if (MDNS.begin(MDNS_HOST)) {
         MDNS.addService("http", "tcp", 80);
     }
-    setupOTA();
+
+    ArduinoOTA.setHostname(MDNS_HOST);
+    ArduinoOTA.onStart([]() {
+        moonCanvas->fillScreen(0x0000);
+        drawCenteredText("FIRMWARE OTA", 104, 0x7E1F);
+        drawCenteredText("UPDATING...", 122, 0xFFFF);
+        moonCanvas->flush();
+    });
+    ArduinoOTA.begin();
+
+    Serial.printf("\n[STATE 1] Connected! Open http://%s.local/ or http://%s/\n",
+                  MDNS_HOST, WiFi.localIP().toString().c_str());
 
     configTime(0, 0, NTP_SERVER);
     struct tm timeinfo;
     while (!getLocalTime(&timeinfo, 50)) {
         if (millis() - lastBlink >= 100) {
-            lastBlink = millis(); ledState = !ledState;
+            lastBlink = millis();
+            ledState = !ledState;
             digitalWrite(LED_PIN, ledState ? LED_ON : LED_OFF);
         }
     }
+    Serial.println("[STATE 2] SNTP synchronized!");
 
     setupWebServer();
     startLuaVM();
@@ -702,37 +864,54 @@ void setup() {
 void loop() {
     server.handleClient();
     ArduinoOTA.handle();
-    yield();
 
+    // Hold onboard BOOT button (GPIO 9) for 3 seconds to clear Wi-Fi
     static unsigned long btnPressStart = 0;
     if (digitalRead(BOOT_BTN) == LOW) {
         if (btnPressStart == 0) btnPressStart = millis();
-        else if (millis() - btnPressStart > 3000UL) triggerWiFiReset();
-    } else btnPressStart = 0;
+        else if (millis() - btnPressStart > 3000UL) {
+            triggerWiFiReset();
+        }
+    } else {
+        btnPressStart = 0;
+    }
 
-    if (isAPMode) return;
+    if (isAPMode) {
+        static unsigned long apBlink = 0;
+        static bool apLed = false;
+        if (millis() - apBlink >= 1000) {
+            apBlink = millis();
+            apLed = !apLed;
+            digitalWrite(LED_PIN, apLed ? LED_ON : LED_OFF);
+        }
+        return;
+    }
+
+    // Auto-exit IDE mode after 5 minutes of inactivity
+    if (ideMode && (millis() - ideLastActivity > IDE_TIMEOUT_MS)) {
+        Serial.println("[IDE] 5-minute timeout reached, resuming normal operations.");
+        exitIdeMode();
+    }
 
     if (Serial.available()) {
         String serialCmd = Serial.readStringUntil('\n');
         serialCmd.trim();
-        if (serialCmd.length() > 0) evalLuaREPL(serialCmd);
+        if (serialCmd.length() > 0) {
+            evalLuaREPL(serialCmd);
+        }
     }
 
     if (reloadRequested) {
         reloadRequested = false;
+        Serial.println("[LUA] Hot-reloading /init.lua...");
         startLuaVM();
-    }
-
-    static unsigned long lastBotToggle = 0;
-    if (altBotLabel.length() > 0 && (millis() - lastBotToggle >= 5000UL)) {
-        lastBotToggle = millis();
-        showAltBottom = !showAltBottom;
-        redrawBottomBanner();
-        moonCanvas->flush();
+        if (ideMode) {
+            drawIdeOverlay();
+        }
     }
 
     static unsigned long lastTick = 0;
-    if (millis() - lastTick > 60000UL) {
+    if (!ideMode && (millis() - lastTick > 60000UL)) {
         lastTick = millis();
         callLuaTick();
     }

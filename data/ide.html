@@ -1,23 +1,28 @@
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ESP32-C3 LittleFS Live Editor &amp; CLI</title>
+<title>MoonMood Lua 5.4 IDE &amp; CLI</title>
 <style>
   body { background:#0d1117; color:#e6edf3; font-family:monospace; margin:16px; }
-  .header { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap; }
+  .header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px; }
   h2 { color:#79c0ff; margin:0; font-size:18px; }
-  .nav-btns { display:flex; gap:8px; align-items:center; }
+  .nav-group { display:flex; align-items:center; gap:8px; }
+  a.back-btn { background:#21262d; color:#e6edf3; text-decoration:none; padding:6px 12px; border-radius:6px; border:1px solid #30363d; font-size:13px; }
+  a.back-btn:hover { background:#30363d; }
   select { background:#161b22; color:#e6edf3; border:1px solid #30363d; padding:6px 10px; border-radius:6px; font-family:monospace; font-size:13px; }
   .grid { display:flex; flex-direction:column; gap:14px; max-width:960px; margin:auto; }
   textarea { width:100%; height:44vh; background:#161b22; color:#c9d1d9; border:1px solid #30363d; padding:12px; font-size:13px; border-radius:6px; box-sizing:border-box; }
   .toolbar { display:flex; align-items:center; gap:12px; margin-top:8px; }
-  button, a.btn { background:#238636; color:#fff; border:none; padding:8px 16px; font-size:14px; border-radius:6px; cursor:pointer; text-decoration:none; display:inline-block; }
-  a.btn.sec { background:#30363d; font-size:12px; padding:6px 12px; }
+  button { background:#238636; color:#fff; border:none; padding:8px 16px; font-size:14px; border-radius:6px; cursor:pointer; }
+  button:hover { background:#2ea043; }
   button.danger { background:#da3633; font-size:12px; padding:6px 12px; }
+  button.danger:hover { background:#f85149; }
   #status { color:#58a6ff; font-size:13px; }
+  .notice { background:#161b22; border:1px solid #30363d; border-radius:6px; padding:8px 12px; font-size:12px; color:#e3b341; }
   .cli-box { background:#010409; border:1px solid #30363d; border-radius:6px; padding:10px; }
-  #cli-log { height:24vh; overflow-y:auto; white-space:pre-wrap; font-size:13px; color:#8b949e; margin-bottom:8px; }
+  #cli-log { height:22vh; overflow-y:auto; white-space:pre-wrap; font-size:13px; color:#8b949e; margin-bottom:8px; }
   .cmd-out { color:#e6edf3; }
   .cmd-in { color:#7ee787; }
   .cli-input-row { display:flex; align-items:center; gap:8px; border-top:1px solid #21262d; padding-top:8px; }
@@ -29,32 +34,31 @@
 <div class="grid">
   <div>
     <div class="header">
-      <div class="nav-btns">
-        <h2>Live File Editor:</h2>
+      <h2>MoonMood Lua 5.4 IDE &amp; CLI</h2>
+      <div class="nav-group">
         <select id="fileSel" onchange="loadFile()">
-          <option value="/init.lua">/init.lua (Lua VM)</option>
-          <option value="/index.html">/index.html (Dashboard UI)</option>
-          <option value="/ide.html">/ide.html (This Editor)</option>
-          <option value="/setup.html">/setup.html (Wi-Fi Setup)</option>
+          <option value="/init.lua">/init.lua</option>
+          <option value="/index.html">/index.html</option>
+          <option value="/ide.html">/ide.html</option>
+          <option value="/setup.html">/setup.html</option>
         </select>
-      </div>
-      <div class="nav-btns">
-        <a class="btn sec" href="/">&larr; Dashboard</a>
-        <button class="danger" onclick="resetWiFi()">Reset Wi-Fi (AP Mode)</button>
+        <a class="back-btn" href="/">&larr; Back to Dashboard</a>
+        <button class="danger" onclick="resetWiFi()">Reset Wi-Fi</button>
       </div>
     </div>
-    <textarea id="code" spellcheck="false">Loading...</textarea>
+    <div class="notice">Display paused ("Configuration in Progress") while IDE is active. Returns to live Moon on Dashboard exit or after 5 minutes of inactivity.</div>
+    <textarea id="code" spellcheck="false" style="margin-top:8px;">Loading...</textarea>
     <div class="toolbar">
-      <button onclick="saveFile()">Save File</button>
+      <button onclick="saveScript()">Save &amp; Hot-Reload</button>
       <span id="status"></span>
     </div>
   </div>
 
   <div class="cli-box">
-    <div id="cli-log">Lua 5.4 Live CLI ready.</div>
+    <div id="cli-log">Lua 5.4 Live CLI ready. Type any expression or command (e.g. on_tick() or moon.get_location()).</div>
     <div class="cli-input-row">
       <span class="prompt">&gt;</span>
-      <input id="cli-in" type="text" placeholder="Type Lua command and press Enter..." autocomplete="off">
+      <input id="cli-in" type="text" placeholder="Type Lua command and press Enter (Up/Down for history)..." autocomplete="off">
     </div>
   </div>
 </div>
@@ -62,28 +66,34 @@
 <script>
   function loadFile() {
     const f = document.getElementById('fileSel').value;
-    document.getElementById('status').textContent = 'Loading ' + f + '...';
-    fetch('/file?name=' + encodeURIComponent(f))
+    document.getElementById('code').value = 'Loading ' + f + '...';
+    fetch('/script?file=' + encodeURIComponent(f))
       .then(r => r.text())
-      .then(t => { document.getElementById('code').value = t; document.getElementById('status').textContent = ''; });
+      .then(t => document.getElementById('code').value = t);
   }
-function saveFile() {
+
+  function saveScript() {
     const f = document.getElementById('fileSel').value;
     const st = document.getElementById('status');
     st.textContent = 'Saving ' + f + '...';
-    const fd = new FormData();
-    fd.append('file', new Blob([document.getElementById('code').value], { type: 'text/plain' }), f);
-    fetch('/upload?file=' + encodeURIComponent(f), { method: 'POST', body: fd })
+    fetch('/upload?file=' + encodeURIComponent(f), { method:'POST', body: document.getElementById('code').value })
       .then(r => r.text())
-      .then(msg => st.textContent = (f === '/init.lua') ? 'Saved & hot-reloaded Lua VM!' : 'Saved ' + f)
-      .catch(e => st.textContent = 'Save error: ' + e);
+      .then(msg => st.textContent = msg)
+      .catch(e => st.textContent = 'Error: ' + e);
   }
+
   function resetWiFi() {
     if (!confirm('Clear saved Wi-Fi credentials and reboot into LunarMoon-Setup AP mode?')) return;
-    fetch('/reset_wifi', { method:'POST' }).then(r => r.text()).then(msg => alert(msg));
+    fetch('/reset_wifi', { method:'POST' })
+      .then(r => r.text())
+      .then(msg => alert(msg));
   }
-  const cliIn = document.getElementById('cli-in'), cliLog = document.getElementById('cli-log');
-  const hist = []; let histIdx = 0;
+
+  const cliIn = document.getElementById('cli-in');
+  const cliLog = document.getElementById('cli-log');
+  const hist = [];
+  let histIdx = 0;
+
   function appendLog(text, cls) {
     const div = document.createElement('div');
     if (cls) div.className = cls;
@@ -91,21 +101,33 @@ function saveFile() {
     cliLog.appendChild(div);
     cliLog.scrollTop = cliLog.scrollHeight;
   }
+
   cliIn.addEventListener('keydown', async (e) => {
-    if (e.key === 'ArrowUp' && histIdx > 0) { histIdx--; cliIn.value = hist[histIdx]; e.preventDefault(); }
-    else if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowUp') {
+      if (histIdx > 0) { histIdx--; cliIn.value = hist[histIdx]; }
+      e.preventDefault();
+    } else if (e.key === 'ArrowDown') {
       if (histIdx < hist.length - 1) { histIdx++; cliIn.value = hist[histIdx]; }
       else { histIdx = hist.length; cliIn.value = ''; }
       e.preventDefault();
     } else if (e.key === 'Enter') {
-      const cmd = cliIn.value.trim(); if (!cmd) return;
-      hist.push(cmd); histIdx = hist.length; cliIn.value = '';
+      const cmd = cliIn.value.trim();
+      if (!cmd) return;
+      hist.push(cmd);
+      histIdx = hist.length;
+      cliIn.value = '';
       appendLog('> ' + cmd, 'cmd-in');
-      const res = await fetch('/exec', { method: 'POST', body: cmd });
-      const out = await res.text();
-      if (out.trim().length > 0) appendLog(out.replace(/\n$/, ''), 'cmd-out');
+
+      try {
+        const res = await fetch('/exec', { method: 'POST', body: cmd });
+        const out = await res.text();
+        if (out.trim().length > 0) appendLog(out.replace(/\n$/, ''), 'cmd-out');
+      } catch (err) {
+        appendLog('Connection error: ' + err, 'cmd-out');
+      }
     }
   });
+
   loadFile();
 </script>
 </body>

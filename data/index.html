@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lunar Phase &amp; Wellness Display</title>
 <style>
@@ -101,7 +102,7 @@
     { name: 'Sleep',  hint: '' },
     { name: 'Stress', hint: '(1=Low, 5=High)' }
   ];
-  let moonTex = null, isDirty = false;
+  let moonTex = null, isDirty = false, statusBusy = false;
   let state = { age: 0, tint: 0, tilt: 0, vals: [3,3,3,2], colors: ['#38bdf8','#34d399','#a78bfa','#f87171'], pulse: true, speed: 2.0 };
 
   function markDirty(dirty) {
@@ -156,7 +157,9 @@
     const ctx = offscreenMoon.getContext('2d'), cx = 110, cy = 110, r = 82;
     const img = ctx.createImageData(220, 220), data = img.data;
     const cosPhase = Math.cos((age / SYNODIC) * 2 * Math.PI), waxing = age < (SYNODIC / 2);
-    const tiltRad = (tiltDeg * Math.PI) / 180, cosT = Math.cos(tiltRad), sinT = Math.sin(tiltRad);
+    const tiltRad = -(tiltDeg || 0) * Math.PI / 180;
+    const cosT = Math.cos(tiltRad);
+    const sinT = Math.sin(tiltRad);
 
     for (let py = 0; py < 220; py++) {
       const dy = py - cy, dy2 = dy * dy;
@@ -223,7 +226,7 @@
     } catch (e) {}
   }
 
-async function detectLocation() {
+  async function detectLocation() {
     const msg = document.getElementById('locMsg');
     msg.style.color = '#79c0ff';
     msg.textContent = 'Detecting location & timezone...';
@@ -258,7 +261,7 @@ async function detectLocation() {
       });
     }
   }
-  
+
   async function saveLocation() {
     const msg  = document.getElementById('locMsg');
     const city = document.getElementById('locCity').value.trim() || 'Custom';
@@ -296,6 +299,8 @@ async function detectLocation() {
   }
 
   async function refreshStatus() {
+    if (statusBusy) return;
+    statusBusy = true;
     try {
       const d = await (await fetch('/status')).json();
       const illum = Math.round(((1 - Math.cos((d.age / SYNODIC) * 2 * Math.PI)) / 2) * 100);
@@ -307,10 +312,13 @@ async function detectLocation() {
       document.getElementById('illum').textContent = `${illum}% (${state.tilt.toFixed(0)}°)`;
       document.getElementById('age').textContent = `${d.age.toFixed(1)} / 29.5 d`;
       document.getElementById('clock').textContent = `${d.mdns} (${d.ip}) • ${d.timeStr} • ${d.rssi} dBm`;
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+      statusBusy = false;
+    }
   }
 
-(async () => {
+  (async () => {
     buildSliders();
     requestAnimationFrame(animateCanvas);
     await refreshStatus();
@@ -319,7 +327,7 @@ async function detectLocation() {
     try {
       const res = await fetch('/texture');
       if (res.ok) moonTex = new Uint8Array(await res.arrayBuffer());
-      lastRenderedAge = -1; // Trigger texture redraw once loaded
+      lastRenderedAge = -1;
     } catch (e) {}
     setInterval(refreshStatus, 15000);
   })();
