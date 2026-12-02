@@ -1,0 +1,9 @@
+# PlatformIO build & IDE artifacts
+.pio/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Exclude personal logs & local observer config if stored in data/
+data/mood_history.csv
+data/location.cfg
