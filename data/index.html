@@ -140,8 +140,8 @@
     state.colors.forEach((c, i) => { const el = document.getElementById('d' + i); if (el) el.style.background = c; });
   }
 
-  function shadeRGB(lum, isLit, tint) {
-    const base = lum * (isLit ? 1.0 : 0.18);
+function shadeRGB(lum, lightFactor, tint) {
+    const base = lum * lightFactor;
     if (tint === 1) return [base * 0.45, base * 0.78, Math.min(255, base * 1.25)];
     if (tint === 2) return [Math.min(255, base * 1.15), base * 0.28, base * 0.18];
     return [base, base * 0.96, base * 0.88];
@@ -156,23 +156,26 @@
     lastRenderedAge = age; lastRenderedTint = tint; lastRenderedTilt = tiltDeg;
     const ctx = offscreenMoon.getContext('2d'), cx = 110, cy = 110, r = 82;
     const img = ctx.createImageData(220, 220), data = img.data;
-    const cosPhase = Math.cos((age / SYNODIC) * 2 * Math.PI), waxing = age < (SYNODIC / 2);
+    const phaseAngle = (age / SYNODIC) * 2 * Math.PI;
+    const sinPhase = Math.sin(phaseAngle), cosPhase = Math.cos(phaseAngle);
+    const dirSign = age < (SYNODIC / 2) ? -1 : 1;
     const tiltRad = -(tiltDeg || 0) * Math.PI / 180;
-    const cosT = Math.cos(tiltRad);
-    const sinT = Math.sin(tiltRad);
+    const cosT = Math.cos(tiltRad), sinT = Math.sin(tiltRad);
+    const r2 = r * r, invR = 1 / r;
 
     for (let py = 0; py < 220; py++) {
       const dy = py - cy, dy2 = dy * dy;
       for (let px = 0; px < 220; px++) {
         const dx = px - cx, idx = (py * 220 + px) * 4;
-        if (dx * dx + dy2 <= r * r && moonTex) {
+        if (dx * dx + dy2 <= r2 && moonTex) {
           const rx =  dx * cosT + dy * sinT;
           const ry = -dx * sinT + dy * cosT;
-          const termX = Math.sqrt(Math.max(0, r * r - ry * ry)) * cosPhase;
-          const isLit = waxing ? (rx >= termX) : (rx <= -termX);
-          const texX = Math.min(239, Math.max(0, Math.round(120 + (rx * 105) / r)));
-          const texY = Math.min(239, Math.max(0, Math.round(120 + (ry * 105) / r)));
-          const [rr, gg, bb] = shadeRGB(moonTex[texY * 240 + texX], isLit, tint);
+          const rz = Math.sqrt(Math.max(0, r2 - rx * rx - ry * ry));
+          const sunDot = (dirSign * rx * sinPhase - rz * cosPhase) * invR;
+          const lightFactor = sunDot > 0 ? (0.18 + 0.82 * Math.pow(Math.min(1, sunDot), 0.65)) : 0.18;
+          const texX = Math.min(239, Math.max(0, Math.round(120 + rx * 105 * invR)));
+          const texY = Math.min(239, Math.max(0, Math.round(120 + ry * 105 * invR)));
+          const [rr, gg, bb] = shadeRGB(moonTex[texY * 240 + texX], lightFactor, tint);
           data[idx] = rr; data[idx+1] = gg; data[idx+2] = bb; data[idx+3] = 255;
         } else {
           data[idx] = 0; data[idx+1] = 0; data[idx+2] = 0; data[idx+3] = 255;

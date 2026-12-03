@@ -25,10 +25,9 @@ const int LED_ON   = LOW;
 const int LED_OFF  = HIGH;
 const int BOOT_BTN = 9; // Onboard BOOT button (Active-LOW, hold 3s to reset Wi-Fi)
 
-// --- GC9A01 Display & Canvas (Wiring: DC=3, CS=5, SCK=6, MOSI=7, RST=4) ---
+// --- GC9A01 Display (Wiring: DC=3, CS=5, SCK=6, MOSI=7, RST=4) ---
 Arduino_DataBus *bus = new Arduino_ESP32SPI(3, 5, 6, 7, GFX_NOT_DEFINED);
 Arduino_GFX *gfx = new Arduino_GC9A01(bus, 4, 0 /* rotation */, true /* IPS */);
-Arduino_Canvas *moonCanvas = new Arduino_Canvas(240, 240, gfx);
 
 const int SCREEN_SIZE = 240;
 const int CENTER      = 120;
@@ -87,45 +86,22 @@ uint16_t hexToRGB565(const String& hexStr, float scale = 1.0f) {
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
 
-uint16_t computeShadedRGB565(uint8_t lum, bool isLit, MoonTint tint) {
-    if (lum == 0) return 0x0000;
-    float phaseScale = isLit ? 1.0f : 0.18f;
-    float base = lum * phaseScale * globalBrightness;
-    uint8_t r, g, b;
-
-    if (tint == TINT_BLUE) {
-        r = (uint8_t)(base * 0.45f);
-        g = (uint8_t)(base * 0.78f);
-        b = (uint8_t)min(255.0f, base * 1.25f);
-    } else if (tint == TINT_BLOOD) {
-        r = (uint8_t)min(255.0f, base * 1.15f);
-        g = (uint8_t)(base * 0.28f);
-        b = (uint8_t)(base * 0.18f);
-    } else {
-        r = (uint8_t)base;
-        g = (uint8_t)(base * 0.96f);
-        b = (uint8_t)(base * 0.88f);
-    }
-    return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
-}
-
 void drawCenteredText(const char* text, int y, uint16_t color) {
     if (!text || text[0] == '\0') return;
-    moonCanvas->setTextSize(1);
-    moonCanvas->setTextColor(color);
+    gfx->setTextSize(1);
+    gfx->setTextColor(color, 0x0000);
     int16_t x1, y1;
     uint16_t w, h;
-    moonCanvas->getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
-    moonCanvas->setCursor(CENTER - (w / 2), y);
-    moonCanvas->print(text);
+    gfx->getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+    gfx->setCursor(CENTER - (w / 2), y);
+    gfx->print(text);
 }
 
 // --- IDE Pause / Resume Helpers ---
 void drawIdeOverlay() {
-    moonCanvas->fillScreen(0x0000);
+    gfx->fillScreen(0x0000);
     drawCenteredText("CONFIGURATION", 104, 0x7E1F);
     drawCenteredText("IN PROGRESS", 122, 0xFFFF);
-    moonCanvas->flush();
 }
 
 void enterIdeMode() {
@@ -167,7 +143,7 @@ void drawWellnessArcs(float breathScale) {
             uint16_t col = isActive ? fgCol : bgCol;
 
             for (int r = rInner; r <= rOuter; r++) {
-                moonCanvas->drawPixel(CENTER + (int)(r * ca), CENTER + (int)(r * sa), col);
+                gfx->drawPixel(CENTER + (int)(r * ca), CENTER + (int)(r * sa), col);
             }
         }
     }
@@ -180,44 +156,79 @@ void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, cons
     currentTopLabel = String(topLabel ? topLabel : "");
     currentBotLabel = String(bottomLabel ? bottomLabel : "");
 
-    uint16_t litLUT[256];
-    uint16_t shadowLUT[256];
-    for (int i = 0; i < 256; i++) {
-        litLUT[i]    = computeShadedRGB565((uint8_t)i, true, tint);
-        shadowLUT[i] = computeShadedRGB565((uint8_t)i, false, tint);
+    // 32-level brightness LUT with 0.65 twilight curve baked in (stored in static BSS, 0 bytes on stack)
+    static const int SHADE_LEVELS = 32;
+    static uint16_t shadeLUT[SHADE_LEVELS][256];
+    for (int s = 0; s < SHADE_LEVELS; s++) {
+        float norm  = (float)s / (float)(SHADE_LEVELS - 1);
+        float curve = (s == 0) ? 0.0f : powf(norm, 0.65f);
+        float level = 0.18f + 0.82f * curve;
+        for (int i = 0; i < 256; i++) {
+            if (i == 0) {
+                shadeLUT[s][i] = 0x0000;
+                continue;
+            }
+            float base = i * level * globalBrightness;
+            uint8_t r, g, b;
+            if (tint == TINT_BLUE) {
+                r = (uint8_t)(base * 0.45f);
+                g = (uint8_t)(base * 0.78f);
+                b = (uint8_t)min(255.0f, base * 1.25f);
+            } else if (tint == TINT_BLOOD) {
+                r = (uint8_t)min(255.0f, base * 1.15f);
+                g = (uint8_t)(base * 0.28f);
+                b = (uint8_t)(base * 0.18f);
+            } else {
+                r = (uint8_t)base;
+                g = (uint8_t)(base * 0.96f);
+                b = (uint8_t)(base * 0.88f);
+            }
+            shadeLUT[s][i] = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+        }
     }
 
     const double SYNODIC_MONTH = 29.53058867;
     double phaseAngle = (lunarAge / SYNODIC_MONTH) * 2.0 * PI;
-    double cosPhase   = cos(phaseAngle);
-    bool waxing       = (lunarAge < (SYNODIC_MONTH / 2.0));
+    float sinPhase    = sinf((float)phaseAngle);
+    float cosPhase    = cosf((float)phaseAngle);
+    float dirSign     = (lunarAge < (SYNODIC_MONTH / 2.0)) ? -1.0f : 1.0f;
 
-    // Negative sign aligns astronomical position angle (CCW on sky) with screen (+y down)
     float tiltRad = -(float)tiltDeg * (PI / 180.0f);
     float cosT    = cosf(tiltRad);
     float sinT    = sinf(tiltRad);
+    const float invR = 1.0f / (float)MOON_RADIUS;
+    const float r2   = (float)(MOON_RADIUS * MOON_RADIUS);
 
-    moonCanvas->fillScreen(0x0000);
+    // Clear top/bottom text bands & stream Moon scanlines via a 480-byte line buffer
+    static uint16_t lineBuf[SCREEN_SIZE];
+    gfx->fillRect(0, 0, SCREEN_SIZE, CENTER - MOON_RADIUS, 0x0000);
+    gfx->fillRect(0, CENTER + MOON_RADIUS + 1, SCREEN_SIZE, SCREEN_SIZE - (CENTER + MOON_RADIUS + 1), 0x0000);
 
     for (int y = -MOON_RADIUS; y <= MOON_RADIUS; y++) {
         int py = CENTER + y;
-        int maxHalfWidth = (int)sqrt((double)(MOON_RADIUS * MOON_RADIUS - y * y));
+        memset(lineBuf, 0, sizeof(lineBuf));
+        int maxHalfWidth = (int)sqrtf(fmaxf(0.0f, r2 - (float)(y * y)));
 
         for (int x = -maxHalfWidth; x <= maxHalfWidth; x++) {
             int px = CENTER + x;
 
             float rx =  x * cosT + y * sinT;
             float ry = -x * sinT + y * cosT;
+            float rz = sqrtf(fmaxf(0.0f, r2 - rx * rx - ry * ry));
 
-            float halfWRot = sqrtf(fmaxf(0.0f, (float)(MOON_RADIUS * MOON_RADIUS) - ry * ry));
-            float termX    = halfWRot * (float)cosPhase;
-            bool isLit     = waxing ? (rx >= termX) : (rx <= -termX);
+            // 3D Lambertian dot product with solar illumination vector for soft terminator gradient
+            float sunDot = (dirSign * rx * sinPhase - rz * cosPhase) * invR;
+            int shadeIdx = 0;
+            if (sunDot > 0.0f) {
+                shadeIdx = (int)(fminf(1.0f, sunDot) * (SHADE_LEVELS - 1) + 0.5f);
+            }
 
-            int texX = constrain(CENTER + (int)((rx * 105.0f) / MOON_RADIUS), 0, 239);
-            int texY = constrain(CENTER + (int)((ry * 105.0f) / MOON_RADIUS), 0, 239);
+            int texX = constrain(CENTER + (int)((rx * 105.0f) * invR), 0, 239);
+            int texY = constrain(CENTER + (int)((ry * 105.0f) * invR), 0, 239);
             uint8_t lum = pgm_read_byte(&moon_texture[texY * SCREEN_SIZE + texX]);
-            moonCanvas->drawPixel(px, py, isLit ? litLUT[lum] : shadowLUT[lum]);
+            lineBuf[px] = shadeLUT[shadeIdx][lum];
         }
+        gfx->draw16bitRGBBitmap(0, py, lineBuf, SCREEN_SIZE, 1);
     }
 
     drawWellnessArcs(1.0f);
@@ -226,8 +237,6 @@ void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, cons
     uint16_t textColor = ((textVal & 0xF8) << 8) | ((textVal & 0xFC) << 3) | (textVal >> 3);
     drawCenteredText(topLabel, 8, textColor);
     drawCenteredText(bottomLabel, 224, textColor);
-
-    moonCanvas->flush();
 }
 
 // --- Load / Save Location & Mood in NVS ---
@@ -296,7 +305,6 @@ static int l_moon_brightness(lua_State *L) {
 static int l_moon_rotation(lua_State *L) {
     int r = (int)luaL_checknumber(L, 1) & 3;
     gfx->setRotation(r);
-    moonCanvas->setRotation(r);
     return 0;
 }
 
@@ -536,12 +544,11 @@ void startAPSetupMode() {
     WiFi.softAP("LunarMoon-Setup");
     delay(200);
 
-    moonCanvas->fillScreen(0x0000);
+    gfx->fillScreen(0x0000);
     drawCenteredText("WIFI SETUP MODE", 70, 0x7E1F);
     drawCenteredText("Connect to Wi-Fi:", 105, 0xFFFF);
     drawCenteredText("LunarMoon-Setup", 122, 0x7FE0);
     drawCenteredText("Open: 192.168.4.1", 155, 0xBDF7);
-    moonCanvas->flush();
 
     server.on("/", HTTP_GET, []() {
         if (LittleFS.exists("/setup.html")) {
@@ -785,15 +792,17 @@ void setup() {
     pinMode(BOOT_BTN, INPUT_PULLUP);
     digitalWrite(LED_PIN, LED_OFF);
 
+    // Initialize GC9A01 at 27 MHz SPI and show boot status immediately
+    gfx->begin(27000000);
+    gfx->fillScreen(0x0000);
+    drawCenteredText("MOONMOOD BOOTING...", 116, 0xFFFF);
+    Serial.printf("[BOOT] Display ready. Free heap: %u bytes\n", ESP.getFreeHeap());
+
     if (!LittleFS.begin(true)) {
         Serial.println("ERROR: LittleFS mount failed!");
     }
 
     loadSavedState();
-
-    gfx->begin();
-    gfx->fillScreen(0x0000);
-    moonCanvas->begin();
 
     prefs.begin("wifi", true);
     String savedSSID = prefs.getString("ssid", "");
@@ -836,10 +845,9 @@ void setup() {
 
     ArduinoOTA.setHostname(MDNS_HOST);
     ArduinoOTA.onStart([]() {
-        moonCanvas->fillScreen(0x0000);
+        gfx->fillScreen(0x0000);
         drawCenteredText("FIRMWARE OTA", 104, 0x7E1F);
         drawCenteredText("UPDATING...", 122, 0xFFFF);
-        moonCanvas->flush();
     });
     ArduinoOTA.begin();
 
