@@ -39,12 +39,19 @@ enum MoonTint {
     TINT_BLOOD  = 2
 };
 
+// --- Brightness State ---
 float globalBrightness = 1.0f;
+bool  autoBrightness   = true;
+float manualBrightness = 1.0f;
 
 // --- Shared Telemetry State for Dashboard ---
 double currentLunarAge    = 0.0;
 int    currentTint        = 0;
 double currentSkyTilt     = 0.0;
+double currentMoonAlt     = 0.0;
+bool   currentMoonVisible = false;
+String currentRiseStr     = "--:--";
+String currentSetStr      = "--:--";
 String currentTopLabel    = "INITIALIZING";
 String currentBotLabel    = "--";
 
@@ -157,18 +164,20 @@ void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, cons
     currentBotLabel = String(bottomLabel ? bottomLabel : "");
 
     // 32-level brightness LUT with 0.65 twilight curve baked in (stored in static BSS, 0 bytes on stack)
+// 32-level brightness LUT: 4% earthshine floor, high-contrast sunlit crescent
     static const int SHADE_LEVELS = 32;
     static uint16_t shadeLUT[SHADE_LEVELS][256];
     for (int s = 0; s < SHADE_LEVELS; s++) {
         float norm  = (float)s / (float)(SHADE_LEVELS - 1);
-        float curve = (s == 0) ? 0.0f : powf(norm, 0.65f);
-        float level = 0.18f + 0.82f * curve;
+        float curve = (s == 0) ? 0.0f : powf(norm, 0.38f);
+        float level = 0.04f + 0.96f * curve;
         for (int i = 0; i < 256; i++) {
             if (i == 0) {
                 shadeLUT[s][i] = 0x0000;
                 continue;
             }
-            float base = i * level * globalBrightness;
+            float gain = (s > 0) ? 1.22f : 1.0f;
+            float base = min(255.0f, i * level * gain) * globalBrightness;
             uint8_t r, g, b;
             if (tint == TINT_BLUE) {
                 r = (uint8_t)(base * 0.45f);
@@ -216,7 +225,6 @@ void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, cons
             float ry = -x * sinT + y * cosT;
             float rz = sqrtf(fmaxf(0.0f, r2 - rx * rx - ry * ry));
 
-            // 3D Lambertian dot product with solar illumination vector for soft terminator gradient
             float sunDot = (dirSign * rx * sinPhase - rz * cosPhase) * invR;
             int shadeIdx = 0;
             if (sunDot > 0.0f) {
@@ -239,24 +247,30 @@ void renderMoonNative(double lunarAge, MoonTint tint, const char* topLabel, cons
     drawCenteredText(bottomLabel, 224, textColor);
 }
 
-// --- Load / Save Location & Mood in NVS ---
+// --- Load / Save Location, Mood & Brightness in NVS ---
 void loadSavedState() {
     prefs.begin("moonmood", true);
-    axisValues[0]   = prefs.getInt("m", 3);
-    axisValues[1]   = prefs.getInt("e", 3);
-    axisValues[2]   = prefs.getInt("s", 3);
-    axisValues[3]   = prefs.getInt("st", 2);
-    axisColors[0]   = prefs.getString("c0", "#38bdf8");
-    axisColors[1]   = prefs.getString("c1", "#34d399");
-    axisColors[2]   = prefs.getString("c2", "#a78bfa");
-    axisColors[3]   = prefs.getString("c3", "#f87171");
-    arcPulseEnabled = prefs.getBool("pulse", true);
-    arcPulseSpeed   = prefs.getFloat("pspd", 2.0f);
-    obsCity         = prefs.getString("city", "Greenwich");
-    obsLat          = prefs.getDouble("lat", 51.48);
-    obsLon          = prefs.getDouble("lon", 0.0);
-    obsTz           = prefs.getDouble("tz", 0.0);
+    axisValues[0]    = prefs.getInt("m", 3);
+    axisValues[1]    = prefs.getInt("e", 3);
+    axisValues[2]    = prefs.getInt("s", 3);
+    axisValues[3]    = prefs.getInt("st", 2);
+    axisColors[0]    = prefs.getString("c0", "#38bdf8");
+    axisColors[1]    = prefs.getString("c1", "#34d399");
+    axisColors[2]    = prefs.getString("c2", "#a78bfa");
+    axisColors[3]    = prefs.getString("c3", "#f87171");
+    arcPulseEnabled  = prefs.getBool("pulse", true);
+    arcPulseSpeed    = prefs.getFloat("pspd", 2.0f);
+    obsCity          = prefs.getString("city", "Greenwich");
+    obsLat           = prefs.getDouble("lat", 51.48);
+    obsLon           = prefs.getDouble("lon", 0.0);
+    obsTz            = prefs.getDouble("tz", 0.0);
+    autoBrightness   = prefs.getBool("abright", true);
+    manualBrightness = prefs.getFloat("mbright", 1.0f);
     prefs.end();
+
+    if (!autoBrightness) {
+        globalBrightness = constrain(manualBrightness, 0.05f, 1.0f);
+    }
 }
 
 void saveMoodNVS() {
@@ -297,9 +311,22 @@ static int l_moon_render(lua_State *L) {
     return 0;
 }
 
+static int l_moon_set_visibility(lua_State *L) {
+    currentMoonAlt     = luaL_checknumber(L, 1);
+    currentMoonVisible = lua_toboolean(L, 2);
+    currentRiseStr     = String(luaL_optstring(L, 3, "--:--"));
+    currentSetStr      = String(luaL_optstring(L, 4, "--:--"));
+    return 0;
+}
+
 static int l_moon_brightness(lua_State *L) {
     globalBrightness = constrain((float)luaL_checknumber(L, 1), 0.0f, 1.0f);
     return 0;
+}
+
+static int l_moon_is_auto_brightness(lua_State *L) {
+    lua_pushboolean(L, autoBrightness);
+    return 1;
 }
 
 static int l_moon_rotation(lua_State *L) {
@@ -430,21 +457,23 @@ static int l_custom_print(lua_State *L) {
 }
 
 static const luaL_Reg moon_lib[] = {
-    {"render",         l_moon_render},
-    {"brightness",     l_moon_brightness},
-    {"rotation",       l_moon_rotation},
-    {"time",           l_moon_time},
-    {"localtime",      l_moon_localtime},
-    {"get_location",   l_moon_get_location},
-    {"set_location",   l_moon_set_location},
-    {"get_axes",       l_moon_get_axes},
-    {"set_axes",       l_moon_set_axes},
-    {"set_arc_colors", l_moon_set_arc_colors},
-    {"set_pulse",      l_moon_set_pulse},
-    {"led",            l_moon_led},
-    {"delay",          l_moon_delay},
-    {"reset_wifi",     l_moon_reset_wifi},
-    {"print",          l_custom_print},
+    {"render",             l_moon_render},
+    {"set_visibility",     l_moon_set_visibility},
+    {"brightness",         l_moon_brightness},
+    {"is_auto_brightness", l_moon_is_auto_brightness},
+    {"rotation",           l_moon_rotation},
+    {"time",               l_moon_time},
+    {"localtime",          l_moon_localtime},
+    {"get_location",       l_moon_get_location},
+    {"set_location",       l_moon_set_location},
+    {"get_axes",           l_moon_get_axes},
+    {"set_axes",           l_moon_set_axes},
+    {"set_arc_colors",     l_moon_set_arc_colors},
+    {"set_pulse",          l_moon_set_pulse},
+    {"led",                l_moon_led},
+    {"delay",              l_moon_delay},
+    {"reset_wifi",         l_moon_reset_wifi},
+    {"print",              l_custom_print},
     {NULL, NULL}
 };
 
@@ -525,7 +554,7 @@ void callLuaTick() {
     }
 }
 
-// --- AP Mode Setup Portal (Fallback if LittleFS /setup.html is missing) ---
+// --- AP Mode Setup Portal ---
 const char HTML_WIFI_SETUP_FALLBACK[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Lunar Moon Wi-Fi Setup</title><style>body{background:#090d14;color:#e6edf3;font-family:sans-serif;padding:20px;}
@@ -593,7 +622,7 @@ void startAPSetupMode() {
 }
 
 void setupWebServer() {
-    // Public Dashboard (exits IDE mode and restores live Moon immediately)
+    // Public Dashboard
     server.on("/", HTTP_GET, []() {
         exitIdeMode();
         if (LittleFS.exists("/index.html")) {
@@ -605,7 +634,7 @@ void setupWebServer() {
         }
     });
 
-    // Developer Lua IDE & Live CLI (pauses Moon ticks & shows Configuration in Progress)
+    // Developer Lua IDE & Live CLI
     server.on("/ide", HTTP_GET, []() {
         enterIdeMode();
         if (LittleFS.exists("/ide.html")) {
@@ -617,7 +646,6 @@ void setupWebServer() {
         }
     });
 
-    // Explicit exit endpoint if needed
     server.on("/ide_exit", HTTP_POST, []() {
         exitIdeMode();
         server.send(200, "text/plain", "OK");
@@ -656,6 +684,12 @@ void setupWebServer() {
         json += "\"age\":" + String(currentLunarAge, 4) + ",";
         json += "\"tint\":" + String(currentTint) + ",";
         json += "\"tilt\":" + String(currentSkyTilt, 1) + ",";
+        json += "\"alt\":" + String(currentMoonAlt, 1) + ",";
+        json += "\"visible\":" + String(currentMoonVisible ? "true" : "false") + ",";
+        json += "\"rise\":\"" + currentRiseStr + "\",";
+        json += "\"set\":\"" + currentSetStr + "\",";
+        json += "\"brightness\":" + String(globalBrightness, 2) + ",";
+        json += "\"autoBrightness\":" + String(autoBrightness ? "true" : "false") + ",";
         json += "\"topLabel\":\"" + topEsc + "\",";
         json += "\"botLabel\":\"" + botEsc + "\",";
         json += "\"arcs\":[" + String(axisValues[0]) + "," + String(axisValues[1]) + "," + String(axisValues[2]) + "," + String(axisValues[3]) + "],";
@@ -668,6 +702,29 @@ void setupWebServer() {
         json += "\"rssi\":" + String(WiFi.RSSI());
         json += "}";
         server.send(200, "application/json", json);
+    });
+
+    // Brightness Control (Auto vs Manual)
+    server.on("/brightness", HTTP_POST, []() {
+        if (server.hasArg("auto")) {
+            autoBrightness = (server.arg("auto") == "1" || server.arg("auto") == "true");
+        }
+        if (server.hasArg("val")) {
+            manualBrightness = constrain(server.arg("val").toFloat(), 0.05f, 1.0f);
+        }
+        prefs.begin("moonmood", false);
+        prefs.putBool("abright", autoBrightness);
+        prefs.putFloat("mbright", manualBrightness);
+        prefs.end();
+
+        if (!autoBrightness) {
+            globalBrightness = manualBrightness;
+        }
+        if (L != nullptr) {
+            luaL_dostring(L, "last_draw = 0");
+            callLuaTick();
+        }
+        server.send(200, "text/plain", autoBrightness ? "Auto brightness enabled" : "Manual brightness saved");
     });
 
     // Save 4-Axis Wellness Check-In & Log to CSV via Lua
@@ -715,7 +772,7 @@ void setupWebServer() {
             luaL_dostring(L, "last_draw = 0");
             callLuaTick();
         }
-        server.send(200, "text/plain", "Location saved (" + obsCity + ") & sky tilt recalculated!");
+        server.send(200, "text/plain", "Location saved (" + obsCity + ") & sky recalculated!");
     });
 
     // Similar Seasonal & Lunar Recall Templates from Lua
@@ -734,7 +791,7 @@ void setupWebServer() {
         server.send(200, "application/json", "[]");
     });
 
-    // File Read / Write / REPL Endpoints for Web IDE (keep ideMode alive)
+    // File Read / Write / REPL Endpoints for Web IDE
     server.on("/script", HTTP_GET, []() {
         enterIdeMode();
         String path = server.hasArg("file") ? server.arg("file") : "/init.lua";
@@ -792,11 +849,10 @@ void setup() {
     pinMode(BOOT_BTN, INPUT_PULLUP);
     digitalWrite(LED_PIN, LED_OFF);
 
-    // Initialize GC9A01 at 27 MHz SPI and show boot status immediately
     gfx->begin(27000000);
     gfx->fillScreen(0x0000);
     drawCenteredText("MOONMOOD BOOTING...", 116, 0xFFFF);
-    Serial.printf("[BOOT] Display ready. Free heap: %u bytes\n", ESP.getFreeHeap());
+    Serial.printf("[BOOT] Display ready. Free heap: %lu bytes\n", ESP.getFreeHeap());
 
     if (!LittleFS.begin(true)) {
         Serial.println("ERROR: LittleFS mount failed!");
@@ -873,7 +929,6 @@ void loop() {
     server.handleClient();
     ArduinoOTA.handle();
 
-    // Hold onboard BOOT button (GPIO 9) for 3 seconds to clear Wi-Fi
     static unsigned long btnPressStart = 0;
     if (digitalRead(BOOT_BTN) == LOW) {
         if (btnPressStart == 0) btnPressStart = millis();
@@ -895,7 +950,6 @@ void loop() {
         return;
     }
 
-    // Auto-exit IDE mode after 5 minutes of inactivity
     if (ideMode && (millis() - ideLastActivity > IDE_TIMEOUT_MS)) {
         Serial.println("[IDE] 5-minute timeout reached, resuming normal operations.");
         exitIdeMode();
